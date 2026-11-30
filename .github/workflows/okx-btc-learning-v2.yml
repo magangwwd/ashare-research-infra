@@ -1,0 +1,54 @@
+name: OKX BTC learning V2
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '35 0 * * *'
+  pull_request:
+    paths:
+      - 'okx-btc-paper-trading/learning.py'
+      - 'okx-btc-paper-trading/paper.py'
+      - '.github/workflows/okx-btc-learning-v2.yml'
+permissions:
+  contents: read
+concurrency:
+  group: okx-btc-learning-v2
+  cancel-in-progress: false
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python okx-btc-paper-trading/learning.py --fixture --out "$RUNNER_TEMP/learning-test"
+  research:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GDRIVE_RCLONE_CONFIG_B64: ${{ secrets.GDRIVE_RCLONE_CONFIG_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify private Drive root
+        run: |
+          set -euo pipefail
+          test -n "$GDRIVE_RCLONE_CONFIG_B64"
+          sudo apt-get update -qq
+          sudo apt-get install -y rclone
+          (umask 077; printf '%s' "$GDRIVE_RCLONE_CONFIG_B64" | base64 --decode > "$RUNNER_TEMP/rclone.conf")
+          rclone --config "$RUNNER_TEMP/rclone.conf" lsf "gdrive:BTC_Quant_System_OKX/okx-btc-paper-trading" >/dev/null
+      - name: Evaluate fixed cohort, record failures and evidence
+        run: python okx-btc-paper-trading/learning.py --out "$RUNNER_TEMP/learning"
+      - name: Immutable archive and byte-level verification
+        run: |
+          set -euo pipefail
+          dest="gdrive:BTC_Quant_System_OKX/okx-btc-paper-trading/evolution/v2/run_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          rclone --config "$RUNNER_TEMP/rclone.conf" copy "$RUNNER_TEMP/learning" "$dest" --immutable --quiet
+          rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/learning" "$dest" --one-way --download --quiet
+      - if: always()
+        run: rm -f "$RUNNER_TEMP/rclone.conf"
