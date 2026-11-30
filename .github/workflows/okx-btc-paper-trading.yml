@@ -1,0 +1,56 @@
+name: OKX BTC paper trading
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+  pull_request:
+    paths:
+      - 'okx-btc-paper-trading/**'
+      - '.github/workflows/okx-btc-paper-trading.yml'
+permissions:
+  contents: read
+concurrency:
+  group: okx-btc-paper-trading
+  cancel-in-progress: false
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python okx-btc-paper-trading/paper.py --fixture --out "$RUNNER_TEMP/paper-test"
+  paper:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GDRIVE_RCLONE_CONFIG_B64: ${{ secrets.GDRIVE_RCLONE_CONFIG_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify Drive access
+        run: |
+          set -euo pipefail
+          test -n "$GDRIVE_RCLONE_CONFIG_B64"
+          sudo apt-get update -qq
+          sudo apt-get install -y rclone
+          (umask 077; printf '%s' "$GDRIVE_RCLONE_CONFIG_B64" | base64 --decode > "$RUNNER_TEMP/rclone.conf")
+          rclone --config "$RUNNER_TEMP/rclone.conf" lsf "gdrive:BTC_Quant_System_OKX/okx-btc-paper-trading" >/dev/null
+      - name: Replay completed market candles and generate review
+        run: |
+          set -euo pipefail
+          python okx-btc-paper-trading/paper.py --out "$RUNNER_TEMP/paper"
+          python okx-btc-paper-trading/review.py "$RUNNER_TEMP/paper"
+      - name: Archive privately and verify bytes
+        run: |
+          set -euo pipefail
+          dest="gdrive:BTC_Quant_System_OKX/okx-btc-paper-trading/runs/run_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          rclone --config "$RUNNER_TEMP/rclone.conf" copy "$RUNNER_TEMP/paper" "$dest" --immutable --quiet
+          rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/paper" "$dest" --one-way --download --quiet
+      - if: always()
+        run: rm -f "$RUNNER_TEMP/rclone.conf"
