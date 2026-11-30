@@ -21,6 +21,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python okx-btc-paper-trading/paper.py --fixture --out "$RUNNER_TEMP/paper-test"
+      - run: python okx-btc-paper-trading/restart_cycles.py --fixture --out "$RUNNER_TEMP/cycle-test"
   paper:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: self-test
@@ -52,5 +53,12 @@ jobs:
           dest="gdrive:BTC_Quant_System_OKX/okx-btc-paper-trading/runs/run_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
           rclone --config "$RUNNER_TEMP/rclone.conf" copy "$RUNNER_TEMP/paper" "$dest" --immutable --quiet
           rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/paper" "$dest" --one-way --download --quiet
+      - name: Separate restartable virtual training ledger
+        run: |
+          set -euo pipefail
+          python okx-btc-paper-trading/restart_cycles.py --out "$RUNNER_TEMP/cycles"
+          dest="gdrive:BTC_Quant_System_OKX/okx-btc-paper-trading/training_cycles/run_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          rclone --config "$RUNNER_TEMP/rclone.conf" copy "$RUNNER_TEMP/cycles" "$dest" --immutable --quiet
+          rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/cycles" "$dest" --one-way --download --quiet
       - if: always()
         run: rm -f "$RUNNER_TEMP/rclone.conf"
