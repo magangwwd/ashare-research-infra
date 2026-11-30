@@ -125,7 +125,7 @@ def execute(bars,registry,out,now,fixture=False):
         result=choose(bars,end)
         created=now if fixture else int(datetime.now(timezone.utc).timestamp()*1000)
         if current_week(created)!=week: raise RuntimeError("week boundary; rerun")
-        start=(created//H+1)*H
+        start=(created//H+2)*H
         c=dict(version=VERSION,week=week,cut=end,created_ms=created,forward_start=start,
                engine=engine,research=result,commit=os.getenv("GITHUB_SHA"),run_id=os.getenv("GITHUB_RUN_ID"))
         dump(new/("cohort_"+week+".json"),c); old[week]=c
@@ -149,7 +149,7 @@ def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--registry",required=True); ap.add_argument("--out",required=True); ap.add_argument("--fixture",action="store_true"); a=ap.parse_args()
     registry=Path(a.registry); out=Path(a.out)
     if a.fixture:
-        now=L.FORWARD+H; end=now//H*H; start=end-84*D-L.WARMUP*H
+        now=L.FORWARD+H; end=now//H*H; start=end-84*D-L.WARMUP*H-H
         bars=[]
         for i in range((end-start)//H):
             o=60000+1500*math.sin(i/5)+500*math.sin(i/31); c=60000+1500*math.sin((i+1)/5)+500*math.sin((i+1)/31)
