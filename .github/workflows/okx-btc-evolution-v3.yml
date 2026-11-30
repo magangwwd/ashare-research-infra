@@ -1,0 +1,66 @@
+name: OKX BTC evolution V3
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '5 1 * * *'
+  pull_request:
+    paths:
+      - 'okx-btc-paper-trading/evolution.py'
+      - 'okx-btc-paper-trading/learning.py'
+      - 'okx-btc-paper-trading/paper.py'
+      - '.github/workflows/okx-btc-evolution-v3.yml'
+permissions:
+  contents: read
+concurrency:
+  group: okx-btc-evolution-v3
+  cancel-in-progress: false
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python okx-btc-paper-trading/evolution.py --fixture --registry "$RUNNER_TEMP/registry-test" --out "$RUNNER_TEMP/evolution-test"
+  research:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GDRIVE_RCLONE_CONFIG_B64: ${{ secrets.GDRIVE_RCLONE_CONFIG_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Restore and verify append-only registry
+        run: |
+          set -euo pipefail
+          test -n "$GDRIVE_RCLONE_CONFIG_B64"
+          sudo apt-get update -qq
+          sudo apt-get install -y rclone
+          (umask 077; printf '%s' "$GDRIVE_RCLONE_CONFIG_B64" | base64 --decode > "$RUNNER_TEMP/rclone.conf")
+          remote="gdrive:BTC_Quant_System_OKX/okx-btc-paper-trading"
+          rclone --config "$RUNNER_TEMP/rclone.conf" lsf "$remote" >/dev/null
+          rclone --config "$RUNNER_TEMP/rclone.conf" mkdir "$remote/evolution/v3/registry"
+          mkdir -p "$RUNNER_TEMP/registry"
+          rclone --config "$RUNNER_TEMP/rclone.conf" copy "$remote/evolution/v3/registry" "$RUNNER_TEMP/registry" --quiet
+          rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/registry" "$remote/evolution/v3/registry" --download --quiet
+      - name: Diagnose, generate and independently evaluate candidate cohorts
+        run: python okx-btc-paper-trading/evolution.py --registry "$RUNNER_TEMP/registry" --out "$RUNNER_TEMP/evolution"
+      - name: Archive evidence then commit prospective registry with verification
+        run: |
+          set -euo pipefail
+          root="gdrive:BTC_Quant_System_OKX/okx-btc-paper-trading/evolution/v3"
+          dest="$root/runs/run_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          rclone --config "$RUNNER_TEMP/rclone.conf" copy "$RUNNER_TEMP/evolution" "$dest" --immutable --quiet
+          rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/evolution" "$dest" --one-way --download --quiet
+          if compgen -G "$RUNNER_TEMP/evolution/new_registry/cohort_*.json" >/dev/null; then
+            python -c 'import glob,json,sys,time; files=glob.glob(sys.argv[1]+"/cohort_*.json"); assert all(json.load(open(f))["forward_start"] > time.time()*1000+600000 for f in files), "registration too late"' "$RUNNER_TEMP/evolution/new_registry"
+            rclone --config "$RUNNER_TEMP/rclone.conf" copy "$RUNNER_TEMP/evolution/new_registry" "$root/registry" --immutable --quiet
+            rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/evolution/new_registry" "$root/registry" --one-way --download --quiet
+          fi
+      - if: always()
+        run: rm -f "$RUNNER_TEMP/rclone.conf"
