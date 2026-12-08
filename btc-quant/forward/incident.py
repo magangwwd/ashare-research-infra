@@ -37,6 +37,9 @@ if mode=="failed":
           "- 可能原因：K线未发布、历史前缀哈希变化、漏跑或Drive读写异常；查看失败步骤。\n"
           "- **不得自动补造历史、忽略缺口或进行实盘交易。**\n"
           "- 若本次失败由网络短暂故障造成，待故障排除可手动重跑；自动健康监控另行告警。\n")
+    detail=os.environ.get("FORWARD_GAP_DETAIL","")
+    if detail:
+        body+="\n- 账本连续性预检："+detail+"\n- 原账本保持冻结，禁止补算缺日；如确需恢复，请先审核恢复计划。\n"
     if match:
         request("POST","/issues/"+str(match["number"])+"/comments",{"body":body})
         print("Forward alert added to existing issue #"+str(match["number"]))
@@ -47,7 +50,7 @@ if mode=="failed":
 elif mode=="recovered":
     if match:
         request("POST","/issues/"+str(match["number"])+"/comments",
-                {"body":"Forward workflow recovered / completed safely: "+run_url})
+                {"body":"A new immutable daily record was published and byte-verified. If this is a recovery epoch, the original gap remains unobserved; no backfill or uninterrupted-performance claim. "+run_url})
         request("PATCH","/issues/"+str(match["number"]),{"state":"closed"})
         print("Forward issue closed after recovery")
     else:
