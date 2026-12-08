@@ -4,24 +4,57 @@ on:
   schedule:
     - cron: '41 2 * * *' # 10:41 Beijing; next day's completed UTC daily archive
   workflow_dispatch:
-  push:
+    inputs:
+      mode:
+        description: 'Normal daily check or explicitly approved future recovery preparation'
+        type: choice
+        options: [normal, prepare_recovery]
+        default: normal
+      approval:
+        description: 'For preparation only: RESTART_FLAT_PAPER'
+        type: string
+        required: false
+      expected_old_sha256:
+        description: 'SHA256 of independently inspected latest original ledger'
+        type: string
+        required: false
+  pull_request:
     paths:
       - '.github/workflows/btc-v3-forward.yml'
+      - 'btc-quant/forward/**'
+      - 'btc-quant/tests/test_v3_forward_recovery.py'
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: btc-v3-forward-single-writer
   cancel-in-progress: false
 
 jobs:
+  recovery-tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest discover -s btc-quant/tests -p 'test_v3_forward*.py' -v
   frozen-forward:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      issues: write
     runs-on: ubuntu-latest
     timeout-minutes: 70
     env:
       PYTHONDONTWRITEBYTECODE: '1'
+      REQUEST_MODE: ${{ inputs.mode || 'normal' }}
+      RECOVERY_APPROVAL: '${{ inputs.approval }}'
+      EXPECTED_OLD_SHA: '${{ inputs.expected_old_sha256 }}'
     steps:
       - name: Checkout operations on main
         uses: actions/checkout@v4
@@ -66,35 +99,62 @@ jobs:
           rclone --config "$RUNNER_TEMP/rclone.conf" copyto \
             "$dest/native_daily_run_38670182049_1__btc_daily_utc.csv" \
             "$RUNNER_TEMP/frozen_base.csv"
-          last="$(grep -E '^btc_v3_forward_[0-9]{8}__state\.json$' "$RUNNER_TEMP/drive_listing.txt" | LC_ALL=C sort | tail -n1 || true)"
+          old_names="$(grep -E '^btc_v3_forward_[0-9]{8}__state\.json$' "$RUNNER_TEMP/drive_listing.txt" || true)"
+          test -z "$(printf '%s\n' "$old_names" | LC_ALL=C sort | uniq -d)" || { echo '::error::Duplicate original ledger names'; exit 1; }
+          last="$(printf '%s\n' "$old_names" | LC_ALL=C sort | tail -n1)"
           if [ -n "$last" ]; then
-            rclone --config "$RUNNER_TEMP/rclone.conf" copyto "$dest/$last" "$RUNNER_TEMP/previous_state.json"
-            echo "PREVIOUS_STATE=$RUNNER_TEMP/previous_state.json" >> "$GITHUB_ENV"
-          else
-            echo "PREVIOUS_STATE=" >> "$GITHUB_ENV"
+            rclone --config "$RUNNER_TEMP/rclone.conf" copyto "$dest/$last" "$RUNNER_TEMP/original_state.json"
+            echo "ORIGINAL_STATE=$RUNNER_TEMP/original_state.json" >> "$GITHUB_ENV"
           fi
-          echo "NEWEST_STATE=$last" >> "$GITHUB_ENV"
-      - name: Confirm one-time frozen genesis or exactly one NEW closed UTC day
+          echo "LEDGER_DEST=$dest" >> "$GITHUB_ENV"
+          rclone --config "$RUNNER_TEMP/rclone.conf" lsf "$dest/" --dirs-only > "$RUNNER_TEMP/drive_dirs.txt"
+          if grep -Fxq 'forward_recovery_v1/' "$RUNNER_TEMP/drive_dirs.txt"; then
+            recover="$dest/forward_recovery_v1"
+            # A partially published recovery directory must fail closed, not restart.
+            rclone --config "$RUNNER_TEMP/rclone.conf" copyto "$recover/recovery_plan.json" "$RUNNER_TEMP/recovery_plan.json"
+            rclone --config "$RUNNER_TEMP/rclone.conf" copyto "$recover/original_last_state.json" "$RUNNER_TEMP/archived_original.json"
+            cmp "$RUNNER_TEMP/original_state.json" "$RUNNER_TEMP/archived_original.json"
+            echo "RECOVERY_PLAN=$RUNNER_TEMP/recovery_plan.json" >> "$GITHUB_ENV"
+            echo "LEDGER_DEST=$recover" >> "$GITHUB_ENV"
+            rclone --config "$RUNNER_TEMP/rclone.conf" lsf "$recover/" --files-only > "$RUNNER_TEMP/recovery_listing.txt"
+            names="$(grep -E '^btc_v3_forward_[0-9]{8}__state\.json$' "$RUNNER_TEMP/recovery_listing.txt" || true)"
+            test -z "$(printf '%s\n' "$names" | LC_ALL=C sort | uniq -d)" || { echo '::error::Duplicate recovered ledger names'; exit 1; }
+            latest="$(printf '%s\n' "$names" | LC_ALL=C sort | tail -n1)"
+            if [ -n "$latest" ]; then
+              rclone --config "$RUNNER_TEMP/rclone.conf" copyto "$recover/$latest" "$RUNNER_TEMP/previous_state.json"
+              rclone --config "$RUNNER_TEMP/rclone.conf" copyto "$recover/recovery_seed.json" "$RUNNER_TEMP/recovery_seed.json"
+              echo "PREVIOUS_STATE=$RUNNER_TEMP/previous_state.json" >> "$GITHUB_ENV"
+              echo "RECOVERY_SEED=$RUNNER_TEMP/recovery_seed.json" >> "$GITHUB_ENV"
+            fi
+          else
+            if [ -n "$last" ]; then echo "PREVIOUS_STATE=$RUNNER_TEMP/original_state.json" >> "$GITHUB_ENV"; fi
+          fi
+      - name: Prepare a new recovery epoch only on explicit manual approval
+        if: env.REQUEST_MODE == 'prepare_recovery'
         run: |
           set -euo pipefail
-          today_utc="$(date -u +%Y-%m-%d)"
-          end_utc="$(date -u -d 'yesterday' +%Y-%m-%d)"
-          if [[ "$end_utc" > '2027-01-06' ]]; then end_utc='2027-01-06'; fi
-          if [[ "$today_utc" < '2026-10-15' ]]; then echo '::error::Cannot predate freeze'; exit 1; fi
-          if [ -n "$PREVIOUS_STATE" ]; then
-            prev="$(python - "$PREVIOUS_STATE" <<'PY'
-          import json,sys
-          print(json.load(open(sys.argv[1]))['state_asof_utc'])
-          PY
-          )"
-            if [[ "$prev" == "$end_utc" ]]; then
-              echo 'No NEW fully closed UTC daily candle; idempotent no-op.'
-              echo 'PROCESS_NEW=false' >> "$GITHUB_ENV"
-              exit 0
-            fi
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test -z "${RECOVERY_PLAN:-}" || { echo '::error::Recovery already exists; never overwrite'; exit 1; }
+          test -n "${ORIGINAL_STATE:-}"
+          python btc-quant/forward/recovery.py prepare --old "$ORIGINAL_STATE" \
+            --expected-sha "$EXPECTED_OLD_SHA" --approval "$RECOVERY_APPROVAL" --out "$RUNNER_TEMP/recovery_prepare"
+          dest="$LEDGER_DEST/forward_recovery_v1"
+          # Approved plan and exact prior bytes are private; no production historical writes.
+          rclone --config "$RUNNER_TEMP/rclone.conf" copy "$RUNNER_TEMP/recovery_prepare" "$dest" --immutable --quiet
+          rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/recovery_prepare" "$dest" --one-way --download --quiet
+          echo 'PROCESS_NEW=false' >> "$GITHUB_ENV"
+          echo 'Recovery plan registered, no new observation; incident remains open until first verified forward record.'
+      - name: Check ledger continuity BEFORE downloading any candles
+        if: env.REQUEST_MODE != 'prepare_recovery'
+        run: |
+          set -euo pipefail
+          cmd=(python btc-quant/forward/recovery.py check --env "$GITHUB_ENV")
+          if [ -n "${ORIGINAL_STATE:-}" ]; then cmd+=(--old "$ORIGINAL_STATE"); fi
+          if [ -n "${RECOVERY_PLAN:-}" ]; then
+            cmd+=(--plan "$RECOVERY_PLAN")
+            if [ -n "${PREVIOUS_STATE:-}" ]; then cmd+=(--previous "$PREVIOUS_STATE" --seed "$RECOVERY_SEED"); fi
           fi
-          echo "PROCESS_NEW=true" >> "$GITHUB_ENV"
-          echo "LATEST_CLOSED_UTC=$end_utc" >> "$GITHUB_ENV"
+          "${cmd[@]}"
       - name: Download original full UTC days, reject gaps/mutations
         if: env.PROCESS_NEW == 'true'
         run: |
@@ -107,12 +167,17 @@ jobs:
         if: env.PROCESS_NEW == 'true'
         run: |
           set -euo pipefail
-          cmd=(python btc-quant/forward/paper.py \
-            --config btc-quant/config/v3_daily_frozen_20261015.json \
+          if [ -n "${RECOVERY_PLAN:-}" ]; then
+            cmd=(python btc-quant/forward/recovery.py advance --old "$ORIGINAL_STATE" --plan "$RECOVERY_PLAN")
+            if [ -n "${PREVIOUS_STATE:-}" ]; then cmd+=(--previous "$PREVIOUS_STATE" --seed "$RECOVERY_SEED"); fi
+          else
+            cmd=(python btc-quant/forward/paper.py)
+            if [ -n "${PREVIOUS_STATE:-}" ]; then cmd+=(--previous "$PREVIOUS_STATE"); fi
+          fi
+          cmd+=(--config btc-quant/config/v3_daily_frozen_20261015.json \
             --engine frozen-v3-code/btc-quant/backtest/run.py \
             --data "$RUNNER_TEMP/fwd_data/btc_daily_utc.csv" \
             --out "$RUNNER_TEMP/fwd_result")
-          if [ -n "$PREVIOUS_STATE" ]; then cmd+=(--previous "$PREVIOUS_STATE"); fi
           "${cmd[@]}"
       - name: Persist Github Actions evidence (30-day mirror)
         if: env.PROCESS_NEW == 'true'
@@ -126,12 +191,12 @@ jobs:
         if: env.PROCESS_NEW == 'true'
         run: |
           set -euo pipefail
-          dest='gdrive:BTC_Quant_System_OKX/BTC_V3_第三轮回测_20261014/'
+          dest="$LEDGER_DEST/"
           rclone --config "$RUNNER_TEMP/rclone.conf" copy "$RUNNER_TEMP/fwd_result" "$dest" --immutable
-          rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/fwd_result" "$dest" --one-way --size-only
+          rclone --config "$RUNNER_TEMP/rclone.conf" check "$RUNNER_TEMP/fwd_result" "$dest" --one-way --download
           echo 'Committed one immutable forward paper daily state, no actual trade submitted.'
-      - name: Close previously reported forward issue after healthy check
-        if: success()
+      - name: Close previously reported forward issue only after a verified new record
+        if: success() && env.PROCESS_NEW == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python btc-quant/forward/incident.py recovered
