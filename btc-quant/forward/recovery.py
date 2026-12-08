@@ -103,7 +103,7 @@ def validate_plan(plan,old,old_hash):
 def advance(old,old_hash,plan,plan_hash,rows,mod,config,now,previous=None,previous_hash=None,seed=None,seed_hash=None):
     first=validate_plan(plan,old,old_hash)
     newest=rows[-1]["date"]
-    if newest!=latest_closed(now) or newest>=now.date():
+    if newest!=now.date()-DAY or newest>=paper.FORWARD_END_EXCLUSIVE:
         raise ValueError("only latest fully closed UTC day may be recorded")
     if any(b["date"]!=a["date"]+DAY for a,b in zip(rows,rows[1:])):
         raise ValueError("historical data gap")
@@ -165,6 +165,8 @@ def main():
         newest=latest_closed(now)
         try:
             status=decision(asof(prev) if prev else None,newest,first)
+            if status=="PROCESS" and newest!=now.date()-DAY:
+                raise ValueError("frozen monitoring window ended; late final-day replay forbidden")
         except ValueError as exc:
             if a.env:
                 with open(a.env,"a",encoding="utf-8") as f: f.write("FORWARD_GAP_DETAIL="+str(exc)+"\n")
