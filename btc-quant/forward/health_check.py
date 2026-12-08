@@ -27,8 +27,8 @@ def api(method,path,data=None):
 
 def check(now=None):
     now=now or datetime.now(timezone.utc)
-    result=api("GET","/actions/workflows/btc-v3-forward.yml/runs?per_page=5")
-    runs=result.get("workflow_runs",[])
+    result=api("GET","/actions/workflows/btc-v3-forward.yml/runs?branch=main&per_page=30")
+    runs=[x for x in result.get("workflow_runs",[])\n          if x.get("head_branch")=="main" and x.get("event") in ("schedule","workflow_dispatch","push")]
     reason=None
     url=""
     if not runs:
@@ -47,7 +47,7 @@ def check(now=None):
         elif age>2:
             reason="前向工作流执行超过2小时，疑似卡住"
     if not reason:
-        print("Forward heartbeat: recent safe run, no alert")
+        print("Forward heartbeat: recent main operational run; this is not proof of a new Drive observation")
         return "healthy"
     existing=api("GET","/issues?state=open&per_page=100")
     match=next((x for x in existing if x.get("title")==TITLE and "pull_request" not in x),None)
