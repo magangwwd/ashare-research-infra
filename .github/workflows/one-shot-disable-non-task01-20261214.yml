@@ -12,9 +12,9 @@ concurrency:
 jobs:
   disable:
     if: >-
-      github.repository == 'magangwwd/ashare-research-infra' && github.ref == 'refs/heads/ops/one-shot-disable-non-task01-20261214' && github.event.head_commit.message == 'ops: one-time authorized disable non-Task01 workflows 20261214'
+      github.repository == 'magangwwd/ashare-research-infra' && github.ref == 'refs/heads/ops/one-shot-disable-non-task01-20261214' && github.event.head_commit.message == 'one-time authorized disable non-Task01 workflows 20261214'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -53,27 +53,20 @@ jobs:
               failed=1
               break
             fi
-          done
-          for status in queued in_progress waiting pending requested; do
-            rows=$(gh api --paginate --method GET "$base/runs" -f status="$status" -F per_page=100 --jq '.workflow_runs[] | [.id,.path] | @tsv')
-            while IFS= "${keep[@]}"; do
-            gh api "$base/workflows/$f" --jq '"KEEP_READBACK " + .path + " " + .state'
-          done
-          exit "$failed"
-\t' read -r id runpath; do
-              [[ -n "$id" && "$id" =~ ^[0-9]+$ ]] || continue
-              for f in "${targets[@]}"; do
-                if [[ "$runpath" == ".github/workflows/$f" || "$runpath" == ".github/workflows/$f@"* ]]; then
-                  if gh api --method POST "$base/runs/$id/cancel"; then
-                    echo "CANCEL_REQUESTED $id $f"
-                  else
-                    echo "CANCEL_FAILED $id $f"
-                    failed=1
-                  fi
-                  break
+            for status in queued in_progress waiting pending requested; do
+              runs=$(gh api --paginate --method GET "$base/workflows/$f/runs" -f status="$status" -F per_page=100 --jq '.workflow_runs[].id')
+              for id in $runs; do
+                [[ "$id" =~ ^[0-9]+$ ]]
+                runpath=$(gh api "$base/runs/$id" --jq .path)
+                [[ "$runpath" == ".github/workflows/$f" || "$runpath" == ".github/workflows/$f@"* ]]
+                if gh api --method POST "$base/runs/$id/cancel"; then
+                  echo "CANCEL_REQUESTED $id $f"
+                else
+                  echo "CANCEL_FAILED $id $f"
+                  failed=1
                 fi
               done
-            done <<< "$rows"
+            done
           done
           for f in "${keep[@]}"; do
             gh api "$base/workflows/$f" --jq '"KEEP_READBACK " + .path + " " + .state'
