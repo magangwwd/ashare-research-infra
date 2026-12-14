@@ -1,8 +1,6 @@
 name: One-time disable non-Task01 workflows 2026-12-14
 on:
-  push:
-    branches: [ops/one-shot-disable-non-task01-20261214]
-    paths: ['.github/workflows/one-shot-disable-non-task01-20261214.yml']
+  workflow_dispatch:
 permissions:
   contents: read
   actions: write
@@ -11,8 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   disable:
-    if: >-
-      github.repository == 'magangwwd/ashare-research-infra' && github.ref == 'refs/heads/ops/one-shot-disable-non-task01-20261214' && github.event.head_commit.message == 'one-time authorized disable non-Task01 workflows 20261214'
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
