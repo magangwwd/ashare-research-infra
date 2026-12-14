@@ -1,0 +1,73 @@
+name: One-time disable non-Task01 workflows 2026-12-14
+on:
+  push:
+    branches: [ops/one-shot-disable-non-task01-20261214]
+    paths: ['.github/workflows/one-shot-disable-non-task01-20261214.yml']
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: one-shot-disable-non-task01-20261214
+  cancel-in-progress: false
+jobs:
+  disable:
+    if: github.repository == 'magangwwd/ashare-research-infra' && github.ref == 'refs/heads/ops/one-shot-disable-non-task01-20261214' && github.event.head_commit.message == 'ops: one-time authorized disable non-Task01 workflows 20261214'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Disable only explicitly approved non-Task01 workflows and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "magangwwd/ashare-research-infra" ]]
+          [[ "$GITHUB_REF" == "refs/heads/ops/one-shot-disable-non-task01-20261214" ]]
+          base="repos/$GITHUB_REPOSITORY/actions"
+          keep=(task01.yml task01-backfill.yml task01-stage-audit.yml task01-verified-stage-resume.yml pipeline-ci.yml watchdog-alert.yml watchdog-ci.yml)
+          targets=(ai-research-data-only.yml astock-quant-ci.yml astock-quant-drive-first.yml astock-quant-legacy-drive.yml astock-quant-rank-watchlist.yml bci-drive-collector.yml bci-drive-read-smoke.yml bci-pages.yml bci-public-http-smoke.yml etf-research-one-shot.yml fina-indicator-conflict-audit.yml finance-jobs-daily.yml finance-jobs-pages.yml finance-jobs-public-smoke.yml finance-jobs-qq-html-probe.yml five-clean-backfill.yml five-clean-pr-check.yml five-stock-decision.yml five-stock-llm-shadow.yml five-stock-morning-packet.yml five-stock-pre-move-kline.yml four-stock-volatility-compare.yml gdrive-auth-healthcheck.yml kline-600351-15m-bridge.yml kline-600351-3y.yml kline-600351-baostock-probe.yml kline-600351-volatility-15m.yml kline-600351-volatility-regime.yml mainboard-swing-unattended-health.yml manual-five-ai-review-pack.yml overseas-data-collector.yml paper-forward-r0-manual.yml publish-verified-five-finance.yml r1-five-after-gold.yml research-ci.yml vol-market-pre20-panel.yml volatility-pre20-deep.yml)
+          for f in "${keep[@]}"; do
+            gh api "$base/workflows/$f" --jq '"KEEP " + .path + " " + .state'
+          done
+          for f in "${targets[@]}"; do
+            for k in "${keep[@]}"; do
+              [[ "$f" != "$k" ]]
+            done
+            p=$(gh api "$base/workflows/$f" --jq .path)
+            [[ "$p" == ".github/workflows/$f" ]]
+          done
+          failed=0
+          for f in "${targets[@]}"; do
+            state=$(gh api "$base/workflows/$f" --jq .state)
+            if [[ "$state" == active ]]; then
+              if ! gh api --method PUT "$base/workflows/$f/disable"; then
+                echo "FAILED_DISABLE $f"
+                failed=1
+                break
+              fi
+            fi
+            state=$(gh api "$base/workflows/$f" --jq .state)
+            echo "RESULT $f $state"
+            if [[ "$state" != disabled* ]]; then
+              failed=1
+              break
+            fi
+            for status in queued in_progress waiting pending requested; do
+              runs=$(gh api --paginate --method GET "$base/workflows/$f/runs" -f status="$status" -F per_page=100 --jq '.workflow_runs[].id')
+              for id in $runs; do
+                [[ "$id" =~ ^[0-9]+$ ]]
+                runpath=$(gh api "$base/runs/$id" --jq .path)
+                [[ "$runpath" == ".github/workflows/$f" || "$runpath" == ".github/workflows/$f@"* ]]
+                if gh api --method POST "$base/runs/$id/cancel"; then
+                  echo "CANCEL_REQUESTED $id $f"
+                else
+                  echo "CANCEL_FAILED $id $f"
+                  failed=1
+                fi
+              done
+            done
+          done
+          for f in "${keep[@]}"; do
+            gh api "$base/workflows/$f" --jq '"KEEP_READBACK " + .path + " " + .state'
+          done
+          exit "$failed"
