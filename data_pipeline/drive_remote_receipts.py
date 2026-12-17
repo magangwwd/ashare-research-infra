@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import hashlib
 
-from .drive_batch_plan import BatchPlanError, plan_batches
+from .drive_batch_plan import (
+    BatchPlanError, plan_batches, plan_resume_from_ledger,
+    validate_persisted_receipt_ledger, validate_resume_checkpoint,
+)
 
 
 def verify_remote_media_receipts(items, candidates, *, stage_id, source_run_id,
@@ -51,3 +54,46 @@ def verify_remote_media_receipts(items, candidates, *, stage_id, source_run_id,
         receipts.append({"path": path, "file_id": file_id, "stage_id": stage_id,
                          "source_run_id": source_run_id, "bytes": len(data), "sha256": digest})
     return receipts
+
+
+def verified_resume_plan(items, ledger, candidates, *, stage_id, source_run_id,
+                         pointer_sha256, checkpoint, now_epoch,
+                         read_pointer, read_metadata, read_media, batch_size=500):
+    """Construct a missing-only audit plan from fresh bytes, never a write grant.
+
+    Candidates must come from a complete fresh listing of the isolated stage.
+    A file uploaded before a ledger was persisted can be adopted only after
+    media verification; a ledger-listed file vanishing or changing ID aborts.
+    This does not acquire a lease, guarantee listing completeness, or fence a writer.
+    """
+    fingerprint = plan_batches(items, batch_size=batch_size)["inventory_sha256"]
+    validate_resume_checkpoint(checkpoint, inventory_sha256=fingerprint,
+                               stage_id=stage_id, source_run_id=source_run_id,
+                               now_epoch=now_epoch)
+    validate_persisted_receipt_ledger(ledger, inventory_sha256=fingerprint,
+                                      stage_id=stage_id, source_run_id=source_run_id,
+                                      pointer_sha256=pointer_sha256)
+
+    def require_same_pointer():
+        try:
+            content = read_pointer()
+        except Exception:
+            raise BatchPlanError("pointer read unavailable; audit blocked") from None
+        if not isinstance(content, bytes) or hashlib.sha256(content).hexdigest() != pointer_sha256:
+            raise BatchPlanError("pointer changed; audit blocked")
+
+    require_same_pointer()
+    # The lower-level planner accepts entries as parameters. This public audit
+    # path creates those entries only from actual media readback, not receipts.
+    fresh = verify_remote_media_receipts(
+        items, candidates, stage_id=stage_id, source_run_id=source_run_id,
+        read_metadata=read_metadata, read_media=read_media)
+    current = {r["path"]: r["file_id"] for r in fresh}
+    if any(current.get(r["path"]) != r["file_id"] for r in ledger["receipts"]):
+        raise BatchPlanError("previously recorded object missing or replaced; audit blocked")
+    output = plan_resume_from_ledger(
+        items, ledger, fresh, stage_id=stage_id, source_run_id=source_run_id,
+        pointer_sha256=pointer_sha256, checkpoint=checkpoint,
+        now_epoch=now_epoch, batch_size=batch_size)
+    require_same_pointer()
+    return output
