@@ -85,7 +85,15 @@ class Drive:
         self.session = session
 
     def request(self, method, url, *, expected=(200,), **kwargs):
-        # Only idempotent requests are retried. Creates use preallocated IDs below.
+        # Retrying a rejected upload-session start is limited to an explicit
+        # 503 and an unchanged preallocated ID. Never retry a POST on a lost
+        # response, conflict, or when starting without a preallocated ID.
+        body = kwargs.get("json")
+        safe_session_start = (
+            method == "POST" and url == UPLOAD
+            and (kwargs.get("params") or {}).get("uploadType") == "resumable"
+            and isinstance(body, dict) and isinstance(body.get("id"), str) and bool(body["id"])
+        )
         for attempt in range(3):
             try:
                 response = self.session.request(method, url, timeout=120, **kwargs)
@@ -94,7 +102,10 @@ class Drive:
             if response is not None and response.status_code in expected:
                 return response
             retryable = response is None or response.status_code in (429, 500, 502, 503, 504)
-            if method not in ("GET", "PUT", "PATCH") or not retryable or attempt == 2:
+            may_retry = (method in ("GET", "PUT", "PATCH") and retryable) or (
+                safe_session_start and response is not None and response.status_code == 503
+            )
+            if not may_retry or attempt == 2:
                 status = response.status_code if response is not None else "network"
                 raise PublishError(f"Drive request failed ({status}); operation={safe_request_operation(method, url, kwargs)}; inspect the current pointer before retrying.") from None
             time.sleep(2 ** attempt)
@@ -126,9 +137,15 @@ class Drive:
         body = {"id": file_id, "name": name, "mimeType": FOLDER, "parents": [parent]}
         try:
             self.request("POST", API, json=body, params={"supportsAllDrives": "true"})
-        except PublishError:
+        except PublishError as create_error:
             # Lost create response is safe to reconcile by this exact preallocated ID.
-            info = self.metadata(file_id)
+            try:
+                info = self.metadata(file_id)
+            except PublishError:
+                # A secondary lookup must not mask the original create failure.
+                raise PublishError(
+                    f"Folder creation could not be verified by metadata lookup. {create_error}"
+                ) from None
             if info.get("name") != name or info.get("mimeType") != FOLDER or parent not in info.get("parents", []):
                 raise PublishError("Folder creation could not be verified.") from None
         return file_id
