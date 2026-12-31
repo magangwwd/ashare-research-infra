@@ -1,0 +1,111 @@
+name: Tencent quote monitor
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/tencent-quote-monitor.yml]
+  workflow_dispatch:
+  schedule:
+    - cron: '40 1,2,5,6 * * 1-5'
+permissions:
+  contents: write
+concurrency:
+  group: tencent-quote-monitor-feed
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Collect and publish public quotes only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, re, time
+          from datetime import datetime, timedelta
+          from decimal import Decimal
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+
+          zone = ZoneInfo("Asia/Shanghai")
+          symbols = ("sh512890", "sh000300")
+          quotes = {}
+          for symbol in symbols:
+              for attempt in range(3):
+                  try:
+                      req = Request("https://qt.gtimg.cn/q=" + symbol, headers={
+                          "User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
+                      with urlopen(req, timeout=15) as r:
+                          if r.status != 200:
+                              raise ValueError("unexpected HTTP status")
+                          fields = re.search(r'v_' + symbol + r'="([^"]+)"',
+                                             r.read().decode("gbk")).group(1).split("~")
+                      if len(fields) < 34 or fields[2] != symbol[2:]:
+                          raise ValueError("invalid symbol or fields")
+                      p, c, h = map(Decimal, (fields[3], fields[32], fields[33]))
+                      if not all(x.is_finite() for x in (p,c,h)) or p <= 0 or h < p:
+                          raise ValueError("invalid quote values")
+                      stamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(tzinfo=zone)
+                      if stamp > datetime.now(zone) + timedelta(seconds=60):
+                          raise ValueError("future quote timestamp")
+                      quotes[symbol] = dict(price=str(p), change_pct=str(c), high=str(h),
+                                            timestamp=stamp.isoformat(), http_status=200)
+                      print(symbol, json.dumps(quotes[symbol]), flush=True)
+                      break
+                  except Exception as exc:
+                      print(f"{symbol}: attempt {attempt+1} failed: {type(exc).__name__}", flush=True)
+                      if attempt == 2:
+                          raise
+                      time.sleep(2)
+          if len({q["timestamp"][:10] for q in quotes.values()}) != 1:
+              raise ValueError("quote dates differ")
+          captured = datetime.now(zone).isoformat()
+          record = dict(schema_version=1, source="Tencent", captured_at=captured,
+                        run_id=os.environ["GITHUB_RUN_ID"],
+                        run_attempt=os.environ["GITHUB_RUN_ATTEMPT"], quotes=quotes)
+          body = (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          branch = "data/tencent-quote-monitor"
+          url = f"https://api.github.com/repos/{repo}/contents/quotes/latest.json"
+          headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                     "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28",
+                     "User-Agent": "tencent-quote-monitor"}
+          def api(method, url, payload=None):
+              req = Request(url, method=method, headers=headers,
+                            data=json.dumps(payload).encode() if payload is not None else None)
+              with urlopen(req, timeout=25) as response:
+                  return json.load(response)
+          for attempt in range(3):
+              try:
+                  try:
+                      old = api("GET", url + "?" + urlencode({"ref": branch}))
+                  except HTTPError as exc:
+                      if exc.code != 404:
+                          raise
+                      old = None
+                  if old:
+                      previous = json.loads(base64.b64decode(old["content"]))
+                      if datetime.fromisoformat(previous["captured_at"]) > datetime.fromisoformat(captured):
+                          raise ValueError("refusing to overwrite newer capture")
+                  payload = {"message": "data: refresh public Tencent quote snapshot",
+                             "content": base64.b64encode(body).decode(),
+                             "branch": branch}
+                  if old:
+                      payload["sha"] = old["sha"]
+                  result = api("PUT", url, payload)
+                  print("PUBLISHED", result["commit"]["sha"], "captured_at", captured, flush=True)
+                  break
+              except HTTPError as exc:
+                  print("feed publish HTTP", exc.code, flush=True)
+                  if attempt == 2 or exc.code not in (409, 422):
+                      raise
+                  time.sleep(2)
+          readback = api("GET", url + "?" + urlencode({"ref": branch}))
+          if base64.b64decode(readback["content"]) != body:
+              raise ValueError("feed readback differs")
+          print("PASS: published public quote feed and verified readback.")
+          PY
