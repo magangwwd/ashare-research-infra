@@ -1,0 +1,52 @@
+name: Tencent quote smoke test
+on:
+  push:
+    branches:
+      - test/tencent-quote-smoke-20261231
+    paths:
+      - .github/workflows/tencent-quote-smoke.yml
+permissions:
+  contents: read
+jobs:
+  quote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Fetch and validate Tencent GBK quotes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import re, time
+          from decimal import Decimal
+          from datetime import datetime
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+          zone = ZoneInfo("Asia/Shanghai")
+          print("runner_time_beijing:", datetime.now(zone).isoformat(), flush=True)
+          dates = []
+          for symbol in ("sh512890", "sh000300"):
+              for attempt in range(3):
+                  try:
+                      request = Request("https://qt.gtimg.cn/q=" + symbol, headers={"User-Agent":"Mozilla/5.0","Referer":"https://gu.qq.com/"})
+                      with urlopen(request, timeout=15) as r:
+                          status = r.status
+                          raw = r.read().decode("gbk")
+                      match = re.search(r'v_' + symbol + r'="([^"]+)"', raw)
+                      assert match, "missing quote"
+                      fields = match.group(1).split("~")
+                      assert len(fields) >= 34 and fields[2] == symbol[2:], "invalid quote fields"
+                      price, change, high = map(Decimal, (fields[3], fields[32], fields[33]))
+                      assert all(x.is_finite() for x in (price, change, high)) and price > 0 and high >= price, "invalid quote values"
+                      stamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(tzinfo=zone)
+                      assert stamp <= datetime.now(zone), "future quote"
+                      dates.append(stamp.date())
+                      print(f"{symbol} HTTP={status} price={price} change_pct={change} high={high} timestamp={stamp.isoformat()}", flush=True)
+                      break
+                  except Exception as exc:
+                      print(f"{symbol} attempt {attempt+1}: {exc}", flush=True)
+                      if attempt == 2:
+                          raise
+                      time.sleep(2)
+          assert dates[0] == dates[1], "quote dates differ"
+          print("PASS: both quotes fetched and validated; this checks interface reachability, not live session freshness.")
+          PY
